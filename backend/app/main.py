@@ -2,8 +2,11 @@ import time
 import uuid
 from typing import Optional
 
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from .config import get_settings
@@ -45,6 +48,32 @@ app.add_middleware(
 
 _START_TIME = time.time()
 _LAST_MODERATION_OK: bool = True
+
+
+@app.exception_handler(SQLAlchemyError)
+async def _database_error_handler(request: Request, exc: SQLAlchemyError) -> JSONResponse:
+    """
+    Return a user-friendly error when the database is unavailable or a query fails.
+    """
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={
+            "detail": "We could not save or retrieve data right now due to a temporary issue. Please try again in a little while."
+        },
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """
+    Return a user-friendly error when request validation fails (e.g., pasted text too long).
+    """
+    return JSONResponse(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        content={
+            "detail": "We could not process your request. Please make sure the pasted text is not empty, stays within the character limit, and that all fields are valid."
+        },
+    )
 
 
 @app.post("/analyze", response_model=AnalyzeResponse)

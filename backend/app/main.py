@@ -1,0 +1,191 @@
+import time
+import uuid
+from typing import Optional
+
+from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.orm import Session
+
+from .config import get_settings
+from .database import Base, engine, get_db
+from .models import Analysis, Feedback
+from .moderation import ModerationError, moderate_text
+from .schemas import (
+    AnalyzeRequest,
+    AnalyzeResponse,
+    FeedbackRequest,
+    FeedbackResponse,
+    HealthzResponse,
+    ModerationResult,
+    Region,
+    SeverityBand,
+)
+from .scoring import SCORING_VERSION, score_moderation
+from .support_content import build_support_content
+from .normalization import normalize_pasted_text
+
+
+settings = get_settings()
+app = FastAPI(title="Comment Climate Check API", version=settings.release_version)
+
+
+# Create tables if they don't exist yet (simple MVP1 approach).
+Base.metadata.create_all(bind=engine)
+
+
+# CORS: frontend origin(s) should be configured via env in real deployments.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # For MVP1/local dev; tighten to specific origins in production deployment configs.
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+_START_TIME = time.time()
+_LAST_MODERATION_OK: bool = True
+
+
+@app.post("/analyze", response_model=AnalyzeResponse)
+async def analyze(
+    payload: AnalyzeRequest,
+    db: Session = Depends(get_db),
+) -> AnalyzeResponse:
+    # Enforce attestation at API level as well.
+    if not payload.attestation.is_self_or_supported:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please confirm this is your post or someone you're supporting before continuing.",
+        )
+
+    # Do not log or persist raw pasted text.
+    # Apply a light normalization pass before sending to moderation:
+    # - drop obvious UI chrome (like/reply/view more)
+    # - mask @handles
+    # - normalize whitespace
+    pasted_text = normalize_pasted_text(payload.pasted_text)
+    locale = payload.locale or "en"
+
+    try:
+        moderation: ModerationResult = await moderate_text(pasted_text, locale=locale)
+        global _LAST_MODERATION_OK
+        _LAST_MODERATION_OK = True
+    except ModerationError as exc:
+        _LAST_MODERATION_OK = False
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="We could not complete the safety check right now. Please try again in a little while.",
+        ) from exc
+
+    # Score the moderation result.
+    scoring_output = score_moderation(moderation)
+
+    # Build support content (static/templates).
+    region: Optional[Region] = payload.region or None
+    support = build_support_content(
+        band=scoring_output.severity_band,
+        top_categories=scoring_output.top_categories,
+        locale=locale,
+        region=region,
+        crisis_tier=scoring_output.crisis_tier,
+    )
+
+    analysis_id = str(uuid.uuid4())
+
+    # Persist minimal analysis record (no raw text).
+    db_analysis = Analysis(
+        id=analysis_id,
+        locale=locale,
+        region=region.value if region is not None else None,
+        label=payload.label,
+        hate_score=scoring_output.hate_score,
+        severity_band=scoring_output.severity_band.value,
+        crisis_tier=scoring_output.crisis_tier,
+        top_categories=scoring_output.top_categories,
+        moderation_model=moderation.moderation_model,
+        scoring_version=scoring_output.scoring_version,
+    )
+    db.add(db_analysis)
+
+    debug_block = None
+    if settings.environment != "prod":
+        debug_block = {
+            "moderation_model": moderation.moderation_model,
+        }
+
+    return AnalyzeResponse(
+        analysis_id=analysis_id,
+        hate_score=scoring_output.hate_score,
+        severity_band=scoring_output.severity_band,
+        crisis_tier=scoring_output.crisis_tier,
+        summary_text=_build_summary_text(scoring_output.severity_band, scoring_output.top_categories),
+        top_categories=scoring_output.top_categories,
+        scoring_version=SCORING_VERSION,
+        locale=locale,
+        support_content=support,
+        debug=debug_block,
+    )
+
+
+def _build_summary_text(band: SeverityBand, top_categories: list[str]) -> str:
+    # Simple, rule-based summaries aligned with SCORING_ENGINE_DESIGN.
+    if not top_categories:
+        if band == SeverityBand.LOW:
+            return "This text does not show strong signs of hate or harassment based on our checks."
+        if band == SeverityBand.MODERATE:
+            return "Some parts of this text may feel a bit dismissive or tiring to read."
+        if band == SeverityBand.HIGH:
+            return "This text includes comments that may feel personally attacking or harsh."
+        return "This text includes comments that may feel very hostile or deeply upsetting."
+
+    primary = top_categories[0]
+    if "identity" in primary:
+        if band in {SeverityBand.HIGH, SeverityBand.SEVERE}:
+            return "Several parts of this text target identity (such as race, nationality, or religion) and may feel hostile or unsafe to read."
+        return "Some parts of this text refer to identity in ways that may feel uncomfortable or unkind."
+    if "self-harm" in primary:
+        return "This text includes mentions of self-harm or very serious distress. It may be important to seek support before reading more."
+    if "harassment" in primary:
+        return "There are comments in this text that may feel rude, dismissive, or personally attacking."
+    if "violence" in primary:
+        return "This text includes mentions of violence that may feel intense or unsettling."
+
+    # Fallback for any other categories.
+    if band == SeverityBand.LOW:
+        return "This text does not show strong signs of hate or harassment based on our checks."
+    if band == SeverityBand.MODERATE:
+        return "Some parts of this text may feel a bit dismissive or tiring to read."
+    if band == SeverityBand.HIGH:
+        return "This text includes comments that may feel personally attacking or harsh."
+    return "This text includes comments that may feel very hostile or deeply upsetting."
+
+
+@app.post("/feedback", response_model=FeedbackResponse)
+def feedback(payload: FeedbackRequest, db: Session = Depends(get_db)) -> FeedbackResponse:
+    feedback_id = str(uuid.uuid4())
+    db_feedback = Feedback(
+        id=feedback_id,
+        analysis_id=payload.analysis_id,
+        helpful=payload.helpful,
+        comment=payload.comment,
+    )
+    db.add(db_feedback)
+    return FeedbackResponse(status="ok")
+
+
+@app.get("/healthz", response_model=HealthzResponse)
+def healthz() -> HealthzResponse:
+    uptime = time.time() - _START_TIME
+    return HealthzResponse(
+        status="ok",
+        uptime_seconds=uptime,
+        version=settings.release_version,
+        moderation_up=_LAST_MODERATION_OK,
+    )
+
+
+def get_app() -> FastAPI:
+    """Convenience accessor for ASGI servers."""
+    return app
+

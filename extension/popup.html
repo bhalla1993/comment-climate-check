@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Comment Climate Check</title>
+    <style>
+      body {
+        font-family: system-ui, -apple-system, sans-serif;
+        margin: 0;
+        padding: 12px 14px;
+        width: 260px;
+        color: #1a1a1a;
+        background: #ffffff;
+      }
+      h1 {
+        font-size: 0.95rem;
+        margin: 0 0 0.4rem;
+        color: #1e3a8a;
+      }
+      p {
+        margin: 0 0 0.65rem;
+        font-size: 0.8rem;
+        color: #4b5563;
+        line-height: 1.4;
+      }
+      ol {
+        margin: 0 0 0.75rem;
+        padding-left: 1.1rem;
+        font-size: 0.8rem;
+        color: #4b5563;
+      }
+      a,
+      button {
+        font-size: 0.8rem;
+      }
+      .actions {
+        display: flex;
+        flex-direction: column;
+        gap: 0.4rem;
+      }
+      button {
+        border: 1px solid #1e3a8a;
+        background: #1e3a8a;
+        color: #ffffff;
+        border-radius: 8px;
+        padding: 0.45rem 0.65rem;
+        cursor: pointer;
+      }
+      button.secondary {
+        background: #ffffff;
+        color: #1e3a8a;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Comment Climate Check</h1>
+    <p>
+      Select text on any page, then right-click →
+      <strong>Check with Comment Climate Check</strong>. Nothing is scraped
+      automatically.
+    </p>
+    <ol>
+      <li>Highlight the comments you want to check</li>
+      <li>Open the context menu</li>
+      <li>Confirm attestation in the web app</li>
+    </ol>
+    <div class="actions">
+      <button type="button" id="open-app">Open web app</button>
+      <button type="button" class="secondary" id="open-options">Extension settings</button>
+    </div>
+    <script src="popup.js"></script>
+  </body>
+</html>

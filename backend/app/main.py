@@ -1,3 +1,4 @@
+import asyncio
 import time
 import uuid
 from collections import Counter, defaultdict
@@ -25,11 +26,14 @@ from .schemas import (
     MetricsSummaryResponse,
     ModerationResult,
     Region,
+    SegmentBreakdown,
+    SegmentBreakdownItem,
     SeverityBand,
 )
-from .scoring import SCORING_VERSION, score_moderation
+from .scoring import score_moderation
 from .support_content import build_support_content
 from .normalization import normalize_pasted_text
+from .segmentation import SegmentationResult, segment_preview, split_into_segments
 
 
 settings = get_settings()
@@ -147,8 +151,10 @@ async def analyze(
             detail="We could not complete the safety check right now. Please try again in a little while.",
         ) from exc
 
-    # Score the moderation result.
+    # Score the moderation result (overall paste — primary signal).
     scoring_output = score_moderation(moderation)
+
+    segment_breakdown = await _build_segment_breakdown(pasted_text, locale=locale)
 
     # Build support content (static/templates).
     region: Optional[Region] = payload.region or None
@@ -189,46 +195,158 @@ async def analyze(
         severity_band=scoring_output.severity_band,
         crisis_tier=scoring_output.crisis_tier,
         mixed_signals=scoring_output.mixed_signals,
-        summary_text=_build_summary_text(scoring_output.severity_band, scoring_output.top_categories),
+        near_boundary=scoring_output.near_boundary,
+        summary_text=_build_summary_text(
+            scoring_output.severity_band,
+            scoring_output.top_categories,
+            locale,
+        ),
         top_categories=scoring_output.top_categories,
-        scoring_version=SCORING_VERSION,
+        scoring_version=scoring_output.scoring_version,
         locale=locale,
         support_content=support,
+        segment_breakdown=segment_breakdown,
         debug=debug_block,
     )
 
 
-def _build_summary_text(band: SeverityBand, top_categories: list[str]) -> str:
-    # Simple, rule-based summaries aligned with SCORING_ENGINE_DESIGN.
+async def _build_segment_breakdown(normalized_text: str, locale: str) -> SegmentBreakdown:
+    """
+    Score each scorable part in parallel. Segment text is never persisted.
+    """
+    split_result: SegmentationResult = split_into_segments(normalized_text)
+
+    if not split_result.available:
+        return SegmentBreakdown(
+            available=False,
+            part_count=len(split_result.segments),
+            segments=[],
+            fallback_reason=split_result.fallback_reason,
+        )
+
+    part_count = len(split_result.segments)
+
+    async def _score_part(index: int, segment_text: str) -> SegmentBreakdownItem | None:
+        try:
+            part_moderation = await moderate_text(segment_text, locale=locale)
+        except ModerationError:
+            return None
+        part_scoring = score_moderation(part_moderation)
+        return SegmentBreakdownItem(
+            part_index=index,
+            part_count=part_count,
+            severity_band=part_scoring.severity_band,
+            hate_score=part_scoring.hate_score,
+            top_categories=part_scoring.top_categories,
+            preview=segment_preview(segment_text),
+        )
+
+    tasks = [
+        _score_part(i + 1, segment_text)
+        for i, segment_text in enumerate(split_result.segments)
+    ]
+    results = await asyncio.gather(*tasks)
+
+    segments = [item for item in results if item is not None]
+    if len(segments) < 2:
+        return SegmentBreakdown(
+            available=False,
+            part_count=part_count,
+            segments=[],
+            fallback_reason="segment_scoring_failed",
+        )
+
+    return SegmentBreakdown(
+        available=True,
+        part_count=part_count,
+        segments=segments,
+    )
+
+
+def _build_summary_text(band: SeverityBand, top_categories: list[str], locale: str = "en") -> str:
+    """Plain-language summary in EN or FR (MVP3.4 content depth)."""
+    fr = (locale or "en").lower().startswith("fr")
+
     if not top_categories:
         if band == SeverityBand.LOW:
-            return "This text does not show strong signs of hate or harassment based on our checks."
+            return (
+                "Ce texte ne montre pas de signes forts de haine ou de harcèlement selon nos vérifications."
+                if fr
+                else "This text does not show strong signs of hate or harassment based on our checks."
+            )
         if band == SeverityBand.MODERATE:
-            return "Some parts of this text may feel a bit dismissive or tiring to read."
+            return (
+                "Certaines parties de ce texte peuvent sembler un peu dépréciatives ou fatigantes à lire."
+                if fr
+                else "Some parts of this text may feel a bit dismissive or tiring to read."
+            )
         if band == SeverityBand.HIGH:
-            return "This text includes comments that may feel personally attacking or harsh."
-        return "This text includes comments that may feel very hostile or deeply upsetting."
+            return (
+                "Ce texte inclut des commentaires qui peuvent sembler personnellement attaquants ou durs."
+                if fr
+                else "This text includes comments that may feel personally attacking or harsh."
+            )
+        return (
+            "Ce texte inclut des commentaires qui peuvent sembler très hostiles ou profondément bouleversants."
+            if fr
+            else "This text includes comments that may feel very hostile or deeply upsetting."
+        )
 
     primary = top_categories[0]
     if "identity" in primary:
         if band in {SeverityBand.HIGH, SeverityBand.SEVERE}:
-            return "Several parts of this text target identity (such as race, nationality, or religion) and may feel hostile or unsafe to read."
-        return "Some parts of this text refer to identity in ways that may feel uncomfortable or unkind."
+            return (
+                "Plusieurs parties de ce texte ciblent l’identité (comme la race, la nationalité ou la religion) et peuvent sembler hostiles ou dangereuses à lire."
+                if fr
+                else "Several parts of this text target identity (such as race, nationality, or religion) and may feel hostile or unsafe to read."
+            )
+        return (
+            "Certaines parties de ce texte font référence à l’identité d’une manière qui peut sembler inconfortable ou peu bienveillante."
+            if fr
+            else "Some parts of this text refer to identity in ways that may feel uncomfortable or unkind."
+        )
     if "self-harm" in primary:
-        return "This text includes mentions of self-harm or very serious distress. It may be important to seek support before reading more."
+        return (
+            "Ce texte inclut des mentions d’automutilation ou de détresse très grave. Il peut être important de chercher du soutien avant d’en lire davantage."
+            if fr
+            else "This text includes mentions of self-harm or very serious distress. It may be important to seek support before reading more."
+        )
     if "harassment" in primary:
-        return "There are comments in this text that may feel rude, dismissive, or personally attacking."
+        return (
+            "Ce texte contient des commentaires qui peuvent sembler impolis, dépréciatifs ou personnellement attaquants."
+            if fr
+            else "There are comments in this text that may feel rude, dismissive, or personally attacking."
+        )
     if "violence" in primary:
-        return "This text includes mentions of violence that may feel intense or unsettling."
+        return (
+            "Ce texte inclut des mentions de violence qui peuvent sembler intenses ou déstabilisantes."
+            if fr
+            else "This text includes mentions of violence that may feel intense or unsettling."
+        )
 
-    # Fallback for any other categories.
     if band == SeverityBand.LOW:
-        return "This text does not show strong signs of hate or harassment based on our checks."
+        return (
+            "Ce texte ne montre pas de signes forts de haine ou de harcèlement selon nos vérifications."
+            if fr
+            else "This text does not show strong signs of hate or harassment based on our checks."
+        )
     if band == SeverityBand.MODERATE:
-        return "Some parts of this text may feel a bit dismissive or tiring to read."
+        return (
+            "Certaines parties de ce texte peuvent sembler un peu dépréciatives ou fatigantes à lire."
+            if fr
+            else "Some parts of this text may feel a bit dismissive or tiring to read."
+        )
     if band == SeverityBand.HIGH:
-        return "This text includes comments that may feel personally attacking or harsh."
-    return "This text includes comments that may feel very hostile or deeply upsetting."
+        return (
+            "Ce texte inclut des commentaires qui peuvent sembler personnellement attaquants ou durs."
+            if fr
+            else "This text includes comments that may feel personally attacking or harsh."
+        )
+    return (
+        "Ce texte inclut des commentaires qui peuvent sembler très hostiles ou profondément bouleversants."
+        if fr
+        else "This text includes comments that may feel very hostile or deeply upsetting."
+    )
 
 
 @app.post("/feedback", response_model=FeedbackResponse)

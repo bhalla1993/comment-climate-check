@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Comment Climate Check — Extension settings</title>
+    <style>
+      body {
+        font-family: system-ui, -apple-system, sans-serif;
+        margin: 0;
+        padding: 16px;
+        color: #1a1a1a;
+        background: #ffffff;
+        max-width: 420px;
+      }
+      h1 {
+        font-size: 1.05rem;
+        color: #1e3a8a;
+        margin: 0 0 0.5rem;
+      }
+      p,
+      label {
+        font-size: 0.85rem;
+        color: #4b5563;
+        line-height: 1.45;
+      }
+      input[type="url"] {
+        width: 100%;
+        box-sizing: border-box;
+        margin: 0.4rem 0 0.75rem;
+        padding: 0.5rem 0.6rem;
+        border: 1px solid #d1d5db;
+        border-radius: 8px;
+      }
+      button {
+        border: 1px solid #1e3a8a;
+        background: #1e3a8a;
+        color: #ffffff;
+        border-radius: 8px;
+        padding: 0.45rem 0.8rem;
+        cursor: pointer;
+        font-size: 0.85rem;
+      }
+      #status {
+        margin-top: 0.65rem;
+        font-size: 0.8rem;
+        color: #166534;
+        min-height: 1.2em;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Extension settings</h1>
+    <p>
+      Set the web app URL the extension should open. For local development use
+      <code>http://localhost:5173</code>. For production, use your deployed
+      frontend origin (no trailing slash).
+    </p>
+    <label for="appBaseUrl">App base URL</label>
+    <input id="appBaseUrl" type="url" placeholder="http://localhost:5173" />
+    <button type="button" id="save">Save</button>
+    <div id="status" role="status"></div>
+    <script src="options.js"></script>
+  </body>
+</html>

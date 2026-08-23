@@ -1,5 +1,12 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { analyzeText, fetchHealthz, fetchMetricsSummary, sendFeedback } from "./api";
+import { analyzePasteQuality, combineSplitPaste } from "./pasteQuality";
+import { loadSessionRecap, pushSessionRecap, SessionRecapEntry } from "./sessionRecap";
+import {
+  buildSupportSummary,
+  getActionCards,
+  Situation,
+} from "./supportActions";
 import {
   AnalyzeRequest,
   AnalyzeResponse,
@@ -9,9 +16,11 @@ import {
   SeverityBand,
 } from "./types";
 
-type Page = "landing" | "check" | "results" | "metrics" | "guides";
+type Page = "landing" | "check" | "results" | "metrics" | "guides" | "terms" | "privacy";
 
 type Locale = "en" | "fr";
+
+type InputMode = "single" | "split";
 
 type ComposerSeed = {
   page: Page;
@@ -22,6 +31,17 @@ type ComposerSeed = {
 const MAX_PASTED_CHARS = 5000;
 const MAX_LABEL_CHARS = 200;
 const GITHUB_SPONSORS_URL = "https://github.com/sponsors/bhalla1993";
+
+const localizeCategoryLabel = (label: string, locale: Locale): string => {
+  if (locale !== "fr") return label;
+  const map: Record<string, string> = {
+    "self-harm / crisis signals": "automutilation / signaux de crise",
+    "identity-based insults": "insultes liées à l’identité",
+    "harassment/abuse": "harcèlement / abus",
+    violence: "violence",
+  };
+  return map[label] ?? label;
+};
 
 interface GuideLink {
   name: string;
@@ -113,6 +133,15 @@ const SUPPORT_GUIDES: GuideCategory[] = [
         contact: "prevnet.ca",
         url: "https://www.prevnet.ca/",
       },
+      {
+        name: "Egale Canada",
+        descriptionEn:
+          "National organization supporting 2SLGBTQI communities, including resources related to safety, wellbeing, and online harm.",
+        descriptionFr:
+          "Organisme national soutenant les communautés 2SLGBTQI, y compris des ressources liées à la sécurité, au bien-être et aux préjudices en ligne.",
+        contact: "egale.ca",
+        url: "https://egale.ca/",
+      },
     ],
   },
   {
@@ -127,6 +156,15 @@ const SUPPORT_GUIDES: GuideCategory[] = [
           "Un portail gratuit financé par le gouvernement fédéral offrant des outils de soutien en santé mentale et en consommation de substances, ainsi que du counseling.",
         contact: "wellnesstogether.ca",
         url: "https://www.wellnesstogether.ca/",
+      },
+      {
+        name: "Talk Suicide Canada",
+        descriptionEn:
+          "24/7 bilingual suicide prevention support by phone or text for people in Canada.",
+        descriptionFr:
+          "Soutien bilingue 24 h/24 et 7 j/7 en prévention du suicide par téléphone ou texto pour les personnes au Canada.",
+        contact: "1-833-456-4566 · talksuicide.ca",
+        url: "https://talksuicide.ca/",
       },
       {
         name: "7 Cups",
@@ -149,6 +187,8 @@ const SUPPORT_GUIDES: GuideCategory[] = [
   },
 ];
 
+/** Manual review stamp for static guide links (founder checklist). */
+const GUIDES_LAST_REVIEWED = "2026-08-23";
 const getInitialComposerSeed = (): ComposerSeed => {
   if (typeof window === "undefined") {
     return {
@@ -158,7 +198,9 @@ const getInitialComposerSeed = (): ComposerSeed => {
     };
   }
 
-  if (window.location.pathname !== "/share") {
+  const path = window.location.pathname;
+  const isShareOrCheck = path === "/share" || path === "/check";
+  if (!isShareOrCheck) {
     return {
       page: "landing",
       label: "",
@@ -170,22 +212,32 @@ const getInitialComposerSeed = (): ComposerSeed => {
   const title = params.get("title")?.trim() ?? "";
   const text = params.get("text")?.trim() ?? "";
   const url = params.get("url")?.trim() ?? "";
-  const pieces = [title, text, url].filter(Boolean);
+  // Extension / share-target seed: prefer selected text; ignore bare URLs as
+  // primary content so we never look like we're fetching remote pages.
+  const pieces = path === "/check" ? [text].filter(Boolean) : [title, text, url].filter(Boolean);
+  const clipped = pieces.join("\n\n").slice(0, MAX_PASTED_CHARS);
 
   return {
-    page: pieces.length > 0 ? "check" : "landing",
-    label: title || "",
-    pastedText: pieces.join("\n\n"),
+    page: clipped.length > 0 ? "check" : path === "/check" ? "check" : "landing",
+    label: title.slice(0, MAX_LABEL_CHARS) || "",
+    pastedText: clipped,
   };
 };
 
 const App: React.FC = () => {
   const initialComposerSeed = getInitialComposerSeed();
   const [page, setPage] = useState<Page>(initialComposerSeed.page);
-  const [locale, setLocale] = useState<Locale>("en");
+  const [locale, setLocale] = useState<Locale>(() => {
+    if (typeof window === "undefined") return "en";
+    const saved = window.localStorage.getItem("ccc_locale");
+    return saved === "fr" || saved === "en" ? saved : "en";
+  });
 
   const [label, setLabel] = useState(initialComposerSeed.label);
   const [pastedText, setPastedText] = useState(initialComposerSeed.pastedText);
+  const [inputMode, setInputMode] = useState<InputMode>("single");
+  const [postText, setPostText] = useState("");
+  const [commentsText, setCommentsText] = useState("");
   const [region, setRegion] = useState<"ca" | "other" | "unspecified">("unspecified");
   const [attested, setAttested] = useState(false);
 
@@ -210,7 +262,19 @@ const App: React.FC = () => {
     const parsed = raw ? parseInt(raw, 10) : 0;
     return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
   });
+  const [sessionRecap, setSessionRecap] = useState<SessionRecapEntry[]>(() => loadSessionRecap());
   const kofiUrl = (import.meta.env.VITE_KOFI_URL as string | undefined)?.trim();
+
+  const effectivePastedText = useMemo(
+    () => (inputMode === "split" ? combineSplitPaste(postText, commentsText) : pastedText),
+    [inputMode, postText, commentsText, pastedText],
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem("ccc_locale", locale);
+    document.documentElement.lang = locale === "fr" ? "fr" : "en";
+  }, [locale]);
 
   useEffect(() => {
     let isMounted = true;
@@ -247,20 +311,50 @@ const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    // Once we've read the shared text into the composer, drop the /share
-    // query string so a page refresh or back-navigation doesn't re-seed it.
+    // Once we've read shared/extension text into the composer, drop the
+    // query string so a refresh doesn't silently re-seed the same paste.
     if (typeof window === "undefined") return;
-    if (window.location.pathname === "/share") {
+    if (window.location.pathname === "/share" || window.location.pathname === "/check") {
       window.history.replaceState({}, "", "/");
     }
   }, []);
 
+  useEffect(() => {
+    if (page !== "results" || !result) return;
+    const heading = document.getElementById("results-main-heading");
+    if (heading) {
+      heading.focus();
+    }
+  }, [page, result?.analysis_id]);
+
   const canSubmit =
     !isSubmitting &&
     attested &&
-    pastedText.trim().length > 0 &&
-    pastedText.length <= MAX_PASTED_CHARS &&
+    effectivePastedText.trim().length > 0 &&
+    effectivePastedText.length <= MAX_PASTED_CHARS &&
     label.length <= MAX_LABEL_CHARS;
+
+  const handleInputModeChange = (mode: InputMode) => {
+    if (mode === inputMode) {
+      return;
+    }
+    if (mode === "split") {
+      const trimmed = pastedText.trim();
+      if (trimmed.includes("\n\n")) {
+        const [first, ...rest] = trimmed.split("\n\n");
+        setPostText(first.trim());
+        setCommentsText(rest.join("\n\n").trim());
+      } else {
+        setPostText("");
+        setCommentsText(trimmed);
+      }
+    } else {
+      setPastedText(combineSplitPaste(postText, commentsText));
+      setPostText("");
+      setCommentsText("");
+    }
+    setInputMode(mode);
+  };
 
   const handleNavigateToCheck = () => {
     setPage("check");
@@ -274,7 +368,7 @@ const App: React.FC = () => {
     setFeedbackSent(false);
 
     const payload: AnalyzeRequest = {
-      pasted_text: pastedText,
+      pasted_text: effectivePastedText,
       label: label.length > 0 ? label : undefined,
       locale,
       region: region === "unspecified" ? undefined : region,
@@ -296,6 +390,13 @@ const App: React.FC = () => {
         const nextCount = sessionCheckCount + 1;
         window.sessionStorage.setItem("ccc_session_check_count", String(nextCount));
         setSessionCheckCount(nextCount);
+        setSessionRecap(
+          pushSessionRecap({
+            band: res.severity_band,
+            checkedAt: new Date().toISOString(),
+            label: label.length > 0 ? label : undefined,
+          }),
+        );
       }
     } catch (e: any) {
       setError(
@@ -339,6 +440,16 @@ const App: React.FC = () => {
 
   const handleOpenGuides = () => {
     setPage("guides");
+    setError(null);
+  };
+
+  const handleOpenTerms = () => {
+    setPage("terms");
+    setError(null);
+  };
+
+  const handleOpenPrivacy = () => {
+    setPage("privacy");
     setError(null);
   };
 
@@ -450,8 +561,16 @@ const App: React.FC = () => {
             locale={locale}
             label={label}
             onLabelChange={setLabel}
+            inputMode={inputMode}
+            onInputModeChange={handleInputModeChange}
             pastedText={pastedText}
             onPastedTextChange={setPastedText}
+            postText={postText}
+            onPostTextChange={setPostText}
+            commentsText={commentsText}
+            onCommentsTextChange={setCommentsText}
+            effectivePastedText={effectivePastedText}
+            sessionRecap={sessionRecap}
             region={region}
             onRegionChange={setRegion}
             attested={attested}
@@ -472,6 +591,8 @@ const App: React.FC = () => {
             onOpenGuides={handleOpenGuides}
             onCheckAnother={() => {
               setPastedText("");
+              setPostText("");
+              setCommentsText("");
               setLabel("");
               setAttested(false);
               setError(null);
@@ -480,6 +601,8 @@ const App: React.FC = () => {
           />
         )}
         {page === "guides" && <SupportGuidesHubPage locale={locale} onBack={() => setPage("landing")} />}
+        {page === "terms" && <LegalPage kind="terms" locale={locale} onBack={() => setPage("landing")} />}
+        {page === "privacy" && <LegalPage kind="privacy" locale={locale} onBack={() => setPage("landing")} />}
         {page === "metrics" && (
           <MetricsDashboard
             locale={locale}
@@ -514,6 +637,12 @@ const App: React.FC = () => {
         <div className="app-footer-actions">
           <button type="button" className="footer-link-button" onClick={handleOpenGuides}>
             {locale === "fr" ? "Centre de ressources de soutien" : "Support guides hub"}
+          </button>
+          <button type="button" className="footer-link-button" onClick={handleOpenTerms}>
+            {locale === "fr" ? "Conditions d’utilisation" : "Terms of use"}
+          </button>
+          <button type="button" className="footer-link-button" onClick={handleOpenPrivacy}>
+            {locale === "fr" ? "Politique de confidentialité" : "Privacy policy"}
           </button>
           {!isCrisisResultsView && (
             <button type="button" className="footer-link-button" onClick={handleOpenMetrics}>
@@ -597,6 +726,9 @@ const LandingPage: React.FC<{ locale: Locale; onGetStarted: () => void; onOpenGu
         </div>
         <div className="callout-pill">
           {t("Support first, blame never.", "Le soutien d’abord, jamais le blâme.")}
+        </div>
+        <div className="callout-pill">
+          {t("Optional browser extension.", "Extension de navigateur facultative.")}
         </div>
       </div>
 
@@ -766,8 +898,16 @@ interface CheckPageProps {
   locale: Locale;
   label: string;
   onLabelChange: (v: string) => void;
+  inputMode: InputMode;
+  onInputModeChange: (mode: InputMode) => void;
   pastedText: string;
   onPastedTextChange: (v: string) => void;
+  postText: string;
+  onPostTextChange: (v: string) => void;
+  commentsText: string;
+  onCommentsTextChange: (v: string) => void;
+  effectivePastedText: string;
+  sessionRecap: SessionRecapEntry[];
   region: "ca" | "other" | "unspecified";
   onRegionChange: (v: "ca" | "other" | "unspecified") => void;
   attested: boolean;
@@ -778,13 +918,57 @@ interface CheckPageProps {
   onSubmit: () => void;
 }
 
+const recapBandLabel = (band: SeverityBand, locale: Locale) => {
+  const fr = locale === "fr";
+  if (band === "low") return fr ? "Calme" : "Calm";
+  if (band === "moderate") return fr ? "Mitigé" : "Mixed";
+  if (band === "high") return fr ? "Lourd" : "Heavy";
+  return fr ? "Très lourd" : "Very heavy";
+};
+
 const CheckPage: React.FC<CheckPageProps> = (props) => {
   const t = (en: string, fr: string) => (props.locale === "fr" ? fr : en);
-  const remainingChars = MAX_PASTED_CHARS - props.pastedText.length;
+  const remainingChars = MAX_PASTED_CHARS - props.effectivePastedText.length;
+  const usedChars = props.effectivePastedText.length;
   const labelRemaining = MAX_LABEL_CHARS - props.label.length;
   const labelHelpId = "ccc-label-help";
   const pasteHelpId = "ccc-paste-help";
   const pasteDisclaimerId = "ccc-paste-disclaimer";
+  const pasteQuality = analyzePasteQuality(props.effectivePastedText);
+  const [showOnboarding, setShowOnboarding] = useState(() => {
+    if (typeof window === "undefined") return false;
+    return window.localStorage.getItem("ccc_onboarding_dismissed") !== "1";
+  });
+
+  const dismissOnboarding = () => {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem("ccc_onboarding_dismissed", "1");
+    }
+    setShowOnboarding(false);
+  };
+
+  const handlePasteFromClipboard = async () => {
+    if (!navigator.clipboard?.readText) {
+      return;
+    }
+    try {
+      const clip = await navigator.clipboard.readText();
+      if (!clip.trim()) {
+        return;
+      }
+      if (props.inputMode === "split") {
+        props.onCommentsTextChange(
+          props.commentsText ? `${props.commentsText.trim()}\n${clip.trim()}` : clip.trim(),
+        );
+      } else {
+        props.onPastedTextChange(
+          props.pastedText ? `${props.pastedText.trim()}\n${clip.trim()}` : clip.trim(),
+        );
+      }
+    } catch {
+      // Clipboard access may be denied — fail silently.
+    }
+  };
 
   return (
     <section className="check">
@@ -795,6 +979,44 @@ const CheckPage: React.FC<CheckPageProps> = (props) => {
           "Nous analysons uniquement le texte que vous collez ici. Rien n’est récupéré ou extrait automatiquement, et il ne s’agit pas d’une évaluation juridique ou clinique — aucun commentateur individuel n’est analysé ou étiqueté.",
         )}
       </p>
+
+      {showOnboarding && (
+        <aside className="onboarding-tip" role="note">
+          <div className="onboarding-tip-body">
+            <p>
+              {t(
+                "Paste only what you want checked — we never fetch from social platforms. You stay in control of every character.",
+                "Collez uniquement ce que vous voulez vérifier — nous n’allons jamais chercher de contenu sur les plateformes. Vous contrôlez chaque caractère.",
+              )}
+            </p>
+            <button type="button" className="link-button" onClick={dismissOnboarding}>
+              {t("Got it", "Compris")}
+            </button>
+          </div>
+        </aside>
+      )}
+
+      {props.sessionRecap.length > 0 && (
+        <aside className="session-recap" aria-label={t("Recent checks this session", "Vérifications récentes cette session")}>
+          <h3>{t("Recent checks this session", "Vérifications récentes cette session")}</h3>
+          <ul>
+            {props.sessionRecap.map((entry, idx) => (
+              <li key={`${entry.checkedAt}-${idx}`}>
+                <span className={`band-chip band-chip-${entry.band}`}>
+                  {recapBandLabel(entry.band, props.locale)}
+                </span>
+                {entry.label && <span className="session-recap-label">{entry.label}</span>}
+                <span className="session-recap-time">
+                  {new Date(entry.checkedAt).toLocaleTimeString(props.locale === "fr" ? "fr-CA" : "en-CA", {
+                    hour: "numeric",
+                    minute: "2-digit",
+                  })}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </aside>
+      )}
 
       <label className="field">
         <span>{t("Optional note (for you)", "Note facultative (pour vous)")}</span>
@@ -815,33 +1037,144 @@ const CheckPage: React.FC<CheckPageProps> = (props) => {
         </small>
       </label>
 
-      <label className="field">
-        <span>{t("Pasted text (post and/or comments)", "Texte collé (publication et/ou commentaires)")}</span>
-        <textarea
-          value={props.pastedText}
-          maxLength={MAX_PASTED_CHARS}
-          onChange={(e) => props.onPastedTextChange(e.target.value)}
-          rows={10}
-          aria-describedby={`${pasteHelpId} ${pasteDisclaimerId}`}
-          placeholder={t(
-            "Paste the parts of the post and comments you want us to check. You don’t need to include names, like counts, or timestamps.",
-            "Collez les parties de la publication et des commentaires que vous souhaitez analyser. Inutile d’inclure les noms, les mentions « J’aime » ou les horodatages.",
-          )}
-        />
+      <fieldset className="field input-mode-toggle">
+        <legend>{t("How do you want to paste?", "Comment souhaitez-vous coller ?")}</legend>
+        <div className="radio-group">
+          <label>
+            <input
+              type="radio"
+              checked={props.inputMode === "single"}
+              onChange={() => props.onInputModeChange("single")}
+            />
+            {t("One combined box", "Une seule zone")}
+          </label>
+          <label>
+            <input
+              type="radio"
+              checked={props.inputMode === "split"}
+              onChange={() => props.onInputModeChange("split")}
+            />
+            {t("Separate post & comments", "Publication et commentaires séparés")}
+          </label>
+        </div>
+      </fieldset>
+
+      {props.inputMode === "single" ? (
+        <label className="field">
+          <span className="field-label-row">
+            <span>{t("Pasted text (post and/or comments)", "Texte collé (publication et/ou commentaires)")}</span>
+            <span
+              className={`char-count-badge${remainingChars < 200 ? " char-count-badge-warn" : ""}`}
+              aria-live="polite"
+            >
+              {usedChars}/{MAX_PASTED_CHARS}
+            </span>
+          </span>
+          <textarea
+            value={props.pastedText}
+            maxLength={MAX_PASTED_CHARS}
+            onChange={(e) => props.onPastedTextChange(e.target.value)}
+            rows={10}
+            aria-describedby={`${pasteHelpId} ${pasteDisclaimerId} ccc-paste-quality`}
+            placeholder={t(
+              "Paste the parts of the post and comments you want us to check. You don’t need to include names, like counts, or timestamps.",
+              "Collez les parties de la publication et des commentaires que vous souhaitez analyser. Inutile d’inclure les noms, les mentions « J’aime » ou les horodatages.",
+            )}
+          />
+        </label>
+      ) : (
+        <div className="split-input">
+          <div className="field-label-row split-char-count">
+            <span className="visually-hidden">
+              {t("Total characters across both fields", "Caractères totaux pour les deux zones")}
+            </span>
+            <span
+              className={`char-count-badge${remainingChars < 200 ? " char-count-badge-warn" : ""}`}
+              aria-live="polite"
+            >
+              {usedChars}/{MAX_PASTED_CHARS}
+            </span>
+          </div>
+          <label className="field">
+            <span>{t("Post text (optional)", "Texte de la publication (facultatif)")}</span>
+            <textarea
+              value={props.postText}
+              onChange={(e) => props.onPostTextChange(e.target.value)}
+              rows={4}
+              aria-describedby={pasteHelpId}
+              placeholder={t(
+                "Paste the original post caption or text, if you have it.",
+                "Collez la légende ou le texte de la publication originale, si vous l’avez.",
+              )}
+            />
+          </label>
+          <label className="field">
+            <span>{t("Comments to check", "Commentaires à vérifier")}</span>
+            <textarea
+              value={props.commentsText}
+              onChange={(e) => props.onCommentsTextChange(e.target.value)}
+              rows={6}
+              aria-describedby={`${pasteHelpId} ccc-paste-quality`}
+              placeholder={t(
+                "Paste the comments you want checked — one per line works well.",
+                "Collez les commentaires à vérifier — un par ligne fonctionne bien.",
+              )}
+            />
+          </label>
+        </div>
+      )}
+
+      <div className="composer-tools">
+        <button type="button" className="secondary composer-tool-button" onClick={() => void handlePasteFromClipboard()}>
+          {t("Paste from clipboard", "Coller depuis le presse-papiers")}
+        </button>
         <small id={pasteHelpId}>
           {t(
-            `Up to ${MAX_PASTED_CHARS} characters. You can paste a post and a few comments together.`,
-            `Jusqu’à ${MAX_PASTED_CHARS} caractères. Vous pouvez coller une publication et quelques commentaires ensemble.`,
+            `Up to ${MAX_PASTED_CHARS} characters total. You can paste a post and comments together.`,
+            `Jusqu’à ${MAX_PASTED_CHARS} caractères au total. Vous pouvez coller une publication et des commentaires ensemble.`,
           )}{" "}
-          ({remainingChars})
+          ({remainingChars} {t("left", "restants")})
         </small>
-        <small className="textarea-disclaimer" id={pasteDisclaimerId}>
-          {t(
-            "We never fetch or scrape this content for you — only the text pasted above is checked.",
-            "Nous n’allons jamais chercher ni extraire ce contenu pour vous — seul le texte collé ci-dessus est vérifié.",
-          )}
-        </small>
-      </label>
+      </div>
+
+      {pasteQuality.issues.length > 0 && props.effectivePastedText.trim().length > 0 && (
+        <div className="paste-quality-tips" id="ccc-paste-quality" role="note">
+          <h4>{t("Paste tips", "Conseils de collage")}</h4>
+          <ul>
+            {pasteQuality.issues.includes("ui_chrome") && (
+              <li>
+                {t(
+                  "This looks like it may include UI labels (Like, Reply, timestamps). You can remove those — we only need the actual words.",
+                  "Cela semble inclure des libellés d’interface (J’aime, Répondre, horodatages). Vous pouvez les retirer — nous n’avons besoin que des mots réels.",
+                )}
+              </li>
+            )}
+            {pasteQuality.issues.includes("very_short") && (
+              <li>
+                {t(
+                  "This paste is quite short. If there are more comments, try including a few so the check reflects the full thread.",
+                  "Ce collage est assez court. S’il y a d’autres commentaires, essayez d’en inclure plusieurs pour que la vérification reflète l’ensemble du fil.",
+                )}
+              </li>
+            )}
+            {pasteQuality.issues.includes("non_en_fr") && (
+              <li>
+                {t(
+                  "This text may not be in English or French. Our UI is bilingual, but the AI estimate may be less reliable for other languages.",
+                  "Ce texte n’est peut-être pas en anglais ou en français. Notre interface est bilingue, mais l’estimation par IA peut être moins fiable pour d’autres langues.",
+                )}
+              </li>
+            )}
+          </ul>
+        </div>
+      )}
+
+      <small className="textarea-disclaimer" id={pasteDisclaimerId}>
+        {t(
+          "We never fetch or scrape this content for you — only the text pasted above is checked.",
+          "Nous n’allons jamais chercher ni extraire ce contenu pour vous — seul le texte collé ci-dessus est vérifié.",
+        )}
+      </small>
 
       {props.isSubmitting && (
         <div className="loading-panel" aria-live="polite">
@@ -915,16 +1248,18 @@ const CheckPage: React.FC<CheckPageProps> = (props) => {
         </div>
       )}
 
-      <button
-        type="button"
-        className="primary"
-        disabled={!props.canSubmit}
-        onClick={props.onSubmit}
-      >
-        {props.isSubmitting
-          ? t("Gently reviewing your text...", "Analyse en douceur de votre texte...")
-          : t("Check comment climate", "Vérifier le climat des commentaires")}
-      </button>
+      <div className="check-submit-bar">
+        <button
+          type="button"
+          className="primary"
+          disabled={!props.canSubmit}
+          onClick={props.onSubmit}
+        >
+          {props.isSubmitting
+            ? t("Gently reviewing your text...", "Analyse en douceur de votre texte...")
+            : t("Check comment climate", "Vérifier le climat des commentaires")}
+        </button>
+      </div>
       <p className="page-disclaimer submit-disclaimer">
         {t(
           "This produces an AI estimate only — not legal advice, not a diagnosis, and not a judgment about any person.",
@@ -958,9 +1293,44 @@ const ResultsPage: React.FC<ResultsPageProps> = ({
   const t = (en: string, fr: string) => (locale === "fr" ? fr : en);
 
   const [showDetails, setShowDetails] = useState(false);
+  const [showSegmentBreakdown, setShowSegmentBreakdown] = useState(false);
+  const [showDetectedSignals, setShowDetectedSignals] = useState(
+    () => result.severity_band !== "severe" && !result.crisis_tier,
+  );
+  const [situation, setSituation] = useState<Situation>("unsure");
+  const [copySummaryState, setCopySummaryState] = useState<"idle" | "copied" | "failed">("idle");
   const [feedbackComment, setFeedbackComment] = useState("");
 
+  const bandLabel = (band: SeverityBand) =>
+    t(
+      band === "low" ? "Calm" : band === "moderate" ? "Mixed" : band === "high" ? "Heavy" : "Very heavy",
+      band === "low" ? "Calme" : band === "moderate" ? "Mitigé" : band === "high" ? "Lourd" : "Très lourd",
+    );
+
   const bandClass = `band-${result.severity_band}`;
+  const segmentBreakdown = result.segment_breakdown;
+  const hasSegmentBreakdown = !!segmentBreakdown?.available && (segmentBreakdown.segments?.length ?? 0) >= 2;
+  const actionCards = getActionCards(
+    situation,
+    result.severity_band,
+    result.top_categories,
+    result.crisis_tier,
+  );
+
+  const handleCopySupportSummary = async () => {
+    const summary = buildSupportSummary(result.severity_band, locale, result.crisis_tier);
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(summary);
+        setCopySummaryState("copied");
+      } else {
+        setCopySummaryState("failed");
+      }
+    } catch {
+      setCopySummaryState("failed");
+    }
+  };
+
   const explainerTone =
     result.severity_band === "low"
       ? t(
@@ -983,35 +1353,37 @@ const ResultsPage: React.FC<ResultsPageProps> = ({
             );
 
   return (
-    <section className="results">
+    <section className="results" aria-labelledby="results-main-heading">
       <header className={`results-header ${bandClass}`}>
         <div className="band-label">
-          <span>{t("Comment climate", "Climat des commentaires")}</span>
-          <span className={`band-chip band-chip-${result.severity_band}`}>
-            {t(
-              result.severity_band === "low"
-                ? "Calm"
-                : result.severity_band === "moderate"
-                ? "Mixed"
-                : result.severity_band === "high"
-                ? "Heavy"
-                : "Very heavy",
-              result.severity_band === "low"
-                ? "Calme"
-                : result.severity_band === "moderate"
-                ? "Mitigé"
-                : result.severity_band === "high"
-                ? "Lourd"
-                : "Très lourd",
-            )}
+          <span
+            id="results-main-heading"
+            tabIndex={-1}
+            className="results-main-heading"
+          >
+            {t("Comment climate", "Climat des commentaires")}
           </span>
+          <span className={`band-chip band-chip-${result.severity_band}`}>{bandLabel(result.severity_band)}</span>
           {result.mixed_signals && (
             <span className="mixed-signals-pill">
               {t("Multiple concerns", "Plusieurs préoccupations")}
             </span>
           )}
+          {result.near_boundary && (
+            <span className="near-boundary-pill">
+              {t("Close to the line", "Proche de la limite")}
+            </span>
+          )}
         </div>
         <p>{result.summary_text}</p>
+        {result.near_boundary && (
+          <p className="near-boundary-note">
+            {t(
+              "This result sits near a severity boundary — our estimate could reasonably land either side. Trust your own reaction to the text.",
+              "Ce résultat se situe près d’une limite de gravité — notre estimation pourrait raisonnablement se situer de l’autre côté. Faites confiance à votre propre réaction face au texte.",
+            )}
+          </p>
+        )}
         {result.crisis_tier && (
           <div className="crisis-indicator">
             {t(
@@ -1069,15 +1441,89 @@ const ResultsPage: React.FC<ResultsPageProps> = ({
               <article className="explainer-card">
                 <h5>{t("Why “Multiple concerns”?", "Pourquoi « Plusieurs préoccupations » ?")}</h5>
                 <p>
-                  {t(
-                    "This pasted text triggered more than one type of concerning signal (for example, both identity-based and harassment-related language). We score the whole pasted text as one unit, so this does not mean specific lines were separated out.",
-                    "Ce texte collé a déclenché plus d’un type de signal préoccupant (par exemple, à la fois un langage lié à l’identité et un langage lié au harcèlement). Nous évaluons l’ensemble du texte collé comme une seule unité, donc cela ne signifie pas que des lignes précises ont été isolées.",
-                  )}
+                  {hasSegmentBreakdown
+                    ? t(
+                        "This pasted text triggered more than one type of concerning signal (for example, both identity-based and harassment-related language). You can expand the part-by-part breakdown below to see which sections feel heavier.",
+                        "Ce texte collé a déclenché plus d’un type de signal préoccupant (par exemple, à la fois un langage lié à l’identité et un langage lié au harcèlement). Vous pouvez développer la ventilation partie par partie ci-dessous pour voir quelles sections semblent plus lourdes.",
+                      )
+                    : t(
+                        "This pasted text triggered more than one type of concerning signal (for example, both identity-based and harassment-related language). We score the whole pasted text as one unit when we cannot split it cleanly into parts.",
+                        "Ce texte collé a déclenché plus d’un type de signal préoccupant (par exemple, à la fois un langage lié à l’identité et un langage lié au harcèlement). Nous évaluons l’ensemble du texte collé comme une seule unité lorsque nous ne pouvons pas le diviser proprement en parties.",
+                      )}
                 </p>
               </article>
             )}
           </div>
         </section>
+
+        {(result.severity_band === "severe" || result.crisis_tier) && !showDetectedSignals && (
+          <button
+            type="button"
+            className="link-button detected-signals-toggle"
+            onClick={() => setShowDetectedSignals(true)}
+          >
+            {t("Show what we detected (optional)", "Afficher ce que nous avons détecté (facultatif)")}
+          </button>
+        )}
+
+        {showDetectedSignals && result.top_categories.length > 0 && (
+          <div className="detected-signals" aria-label={t("Detected signal types", "Types de signaux détectés")}>
+            <h4>{t("Signal types in this paste", "Types de signaux dans ce texte")}</h4>
+            <ul className="category-chips">
+              {result.top_categories.map((cat) => (
+                <li key={cat} className="category-chip">
+                  {localizeCategoryLabel(cat, locale)}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {hasSegmentBreakdown && (
+          <section className="segment-breakdown" aria-labelledby="segment-breakdown-title">
+            <button
+              type="button"
+              className="link-button segment-breakdown-toggle"
+              aria-expanded={showSegmentBreakdown}
+              onClick={() => setShowSegmentBreakdown((v) => !v)}
+            >
+              {showSegmentBreakdown
+                ? t("Hide part-by-part breakdown", "Masquer la ventilation partie par partie")
+                : t(
+                    `See part-by-part breakdown (${segmentBreakdown!.part_count} parts)`,
+                    `Voir la ventilation partie par partie (${segmentBreakdown!.part_count} parties)`,
+                  )}
+            </button>
+            {showSegmentBreakdown && (
+              <div className="segment-breakdown-list">
+                <p id="segment-breakdown-title" className="segment-breakdown-intro">
+                  {t(
+                    "Each part is labeled neutrally — we never identify or rank individuals. The overall band above reflects the full paste.",
+                    "Chaque partie est étiquetée de façon neutre — nous n’identifions ni ne classons jamais des personnes. La bande globale ci-dessus reflète l’ensemble du texte collé.",
+                  )}
+                </p>
+                <ol>
+                  {segmentBreakdown!.segments.map((segment) => (
+                    <li key={segment.part_index} className="segment-item">
+                      <div className="segment-item-header">
+                        <span className="segment-part-label">
+                          {t(
+                            `Part ${segment.part_index} of ${segment.part_count}`,
+                            `Partie ${segment.part_index} sur ${segment.part_count}`,
+                          )}
+                        </span>
+                        <span className={`band-chip band-chip-${segment.severity_band}`}>
+                          {bandLabel(segment.severity_band)}
+                        </span>
+                      </div>
+                      <p className="segment-preview">{segment.preview}</p>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            )}
+          </section>
+        )}
 
         <button type="button" className="link-button" onClick={() => setShowDetails((v) => !v)}>
           {showDetails
@@ -1090,10 +1536,13 @@ const ResultsPage: React.FC<ResultsPageProps> = ({
             <p>
               {t("Internal score:", "Score interne :")} <strong>{result.hate_score.toFixed(1)}</strong> / 100
             </p>
-            <p>
-              {t("Top contributing categories:", "Principales catégories contributrices :")}{" "}
-              {result.top_categories.join(", ") || t("none", "aucune")}
-            </p>
+            {(result.severity_band !== "severe" && !result.crisis_tier) && (
+              <p>
+                {t("Top contributing categories:", "Principales catégories contributrices :")}{" "}
+                {result.top_categories.map((c) => localizeCategoryLabel(c, locale)).join(", ") ||
+                  t("none", "aucune")}
+              </p>
+            )}
             <p className="explanation">
               {t(
                 `This estimate is based on an AI moderation model and a deterministic scoring rule set (version ${result.scoring_version}). It can make mistakes and is not a legal judgment.`,
@@ -1105,6 +1554,41 @@ const ResultsPage: React.FC<ResultsPageProps> = ({
 
         <div className="support-block">
           <h3>{result.support_content.title}</h3>
+
+          <fieldset className="situation-prompts">
+            <legend>{t("Which best describes you right now?", "Quelle option vous décrit le mieux en ce moment ?")}</legend>
+            <div className="situation-prompt-buttons" role="radiogroup">
+              {(
+                [
+                  ["targeted", "I'm the person being targeted", "Je suis la personne visée"],
+                  ["supporting", "I'm supporting someone", "J’accompagne quelqu’un"],
+                  ["unsure", "I'm not sure / just checking", "Je ne suis pas sûr·e / je vérifie"],
+                ] as const
+              ).map(([value, en, fr]) => (
+                <button
+                  key={value}
+                  type="button"
+                  className={`situation-prompt-button${situation === value ? " is-active" : ""}`}
+                  aria-pressed={situation === value}
+                  onClick={() => setSituation(value)}
+                >
+                  {t(en, fr)}
+                </button>
+              ))}
+            </div>
+          </fieldset>
+
+          {actionCards.length > 0 && (
+            <div className="action-cards" aria-label={t("Suggested next steps", "Prochaines étapes suggérées")}>
+              {actionCards.map((card) => (
+                <article key={card.titleEn} className="action-card">
+                  <h4>{t(card.titleEn, card.titleFr)}</h4>
+                  <p>{t(card.bodyEn, card.bodyFr)}</p>
+                </article>
+              ))}
+            </div>
+          )}
+
           {result.support_content.body_paragraphs.map((p, idx) => (
             <p key={idx}>{p}</p>
           ))}
@@ -1133,6 +1617,21 @@ const ResultsPage: React.FC<ResultsPageProps> = ({
           <button type="button" className="link-button guides-link" onClick={onOpenGuides}>
             {t("See more support guides →", "Voir plus de guides de soutien →")}
           </button>
+          <div className="copy-summary-row">
+            <button type="button" className="secondary copy-summary-button" onClick={() => void handleCopySupportSummary()}>
+              {t("Copy a calm summary for someone you trust", "Copier un résumé calme pour une personne de confiance")}
+            </button>
+            {copySummaryState === "copied" && (
+              <span className="copy-summary-status" role="status">
+                {t("Copied.", "Copié.")}
+              </span>
+            )}
+            {copySummaryState === "failed" && (
+              <span className="copy-summary-status copy-summary-status-error" role="status">
+                {t("Could not copy — try selecting the text manually.", "Impossible de copier — essayez de sélectionner le texte manuellement.")}
+              </span>
+            )}
+          </div>
         </div>
 
         <p className="privacy-note">
@@ -1387,6 +1886,20 @@ const MetricsDashboard: React.FC<MetricsDashboardProps> = ({
 
 const SupportGuidesHubPage: React.FC<{ locale: Locale; onBack: () => void }> = ({ locale, onBack }) => {
   const t = (en: string, fr: string) => (locale === "fr" ? fr : en);
+  const [isOffline, setIsOffline] = useState(() =>
+    typeof navigator !== "undefined" ? !navigator.onLine : false,
+  );
+
+  useEffect(() => {
+    const onOnline = () => setIsOffline(false);
+    const onOffline = () => setIsOffline(true);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
 
   return (
     <section className="guides-hub">
@@ -1400,6 +1913,24 @@ const SupportGuidesHubPage: React.FC<{ locale: Locale; onBack: () => void }> = (
           "Ce centre répertorie des ressources externes, tierces, que nous n’avons pas créées et que nous ne contrôlons ni ne surveillons. Il ne s’agit pas d’un avis médical ou juridique, ni d’un service de crise en soi. Si vous ou une autre personne êtes en danger immédiat, veuillez contacter les services d’urgence locaux sans attendre.",
         )}
       </p>
+
+      {isOffline && (
+        <aside className="guides-offline-banner" role="status">
+          {t(
+            "You’re offline. This guide list is available from your device cache. External links need a connection to open.",
+            "Vous êtes hors ligne. Cette liste de guides est disponible depuis le cache de votre appareil. Les liens externes nécessitent une connexion pour s’ouvrir.",
+          )}
+        </aside>
+      )}
+
+      {!isOffline && (
+        <p className="guides-offline-hint">
+          {t(
+            "After you visit this page once online, the guide list stays available offline via the app shell. External helpline sites still need a network connection.",
+            "Après une visite en ligne, cette liste de guides reste disponible hors ligne via l’application. Les sites d’aide externes nécessitent toujours une connexion.",
+          )}
+        </p>
+      )}
 
       {SUPPORT_GUIDES.map((category) => (
         <div className="guide-category" key={category.titleEn}>
@@ -1423,10 +1954,78 @@ const SupportGuidesHubPage: React.FC<{ locale: Locale; onBack: () => void }> = (
 
       <p className="page-disclaimer guides-footer-note">
         {t(
-          "Know a resource that should be here? Reach out via the project's GitHub repository.",
-          "Vous connaissez une ressource qui devrait figurer ici ? Contactez-nous via le dépôt GitHub du projet.",
+          `Links last reviewed: ${GUIDES_LAST_REVIEWED}. Know a resource that should be here? Reach out via the project's GitHub repository.`,
+          `Liens vérifiés le : ${GUIDES_LAST_REVIEWED}. Vous connaissez une ressource qui devrait figurer ici ? Contactez-nous via le dépôt GitHub du projet.`,
         )}
       </p>
+    </section>
+  );
+};
+
+const LegalPage: React.FC<{ kind: "terms" | "privacy"; locale: Locale; onBack: () => void }> = ({
+  kind,
+  locale,
+  onBack,
+}) => {
+  const t = (en: string, fr: string) => (locale === "fr" ? fr : en);
+  const isTerms = kind === "terms";
+
+  return (
+    <section className="legal-page">
+      <button type="button" className="link-button" onClick={onBack}>
+        {t("← Back to home", "← Retour à l’accueil")}
+      </button>
+      <h2>{isTerms ? t("Terms of use", "Conditions d’utilisation") : t("Privacy policy", "Politique de confidentialité")}</h2>
+      <p className="legal-draft-banner" role="note">
+        {t(
+          "Draft placeholder for closed beta. This is not lawyer-reviewed legal advice. A formal review is planned before any broad public launch.",
+          "Ébauche provisoire pour la bêta fermée. Ceci n’est pas un avis juridique révisé par un avocat. Une revue formelle est prévue avant tout lancement public élargi.",
+        )}
+      </p>
+
+      {isTerms ? (
+        <>
+          <p>
+            {t(
+              "Comment Climate Check provides an AI-estimated emotional-weight signal for text you choose to paste, plus supportive suggestions. It is not a legal tool, not a hate-crime detector, not a moderation or enforcement service, and not therapy, diagnosis, or a crisis service.",
+              "Comment Climate Check fournit un signal estimé par IA du poids émotionnel du texte que vous choisissez de coller, ainsi que des suggestions de soutien. Ce n’est pas un outil juridique, ni un détecteur de crime haineux, ni un service de modération ou d’application, ni une thérapie, un diagnostic ou un service de crise.",
+            )}
+          </p>
+          <p>
+            {t(
+              "You agree to paste only content you own or are supporting someone directly affected by, and not to use this tool to harass, shame, or profile other people.",
+              "Vous acceptez de coller uniquement du contenu qui vous appartient ou concernant une personne que vous soutenez directement, et de ne pas utiliser cet outil pour harceler, blâmer ou profiler d’autres personnes.",
+            )}
+          </p>
+          <p>
+            {t(
+              "Estimates can be wrong. Always trust your own judgment and seek professional or emergency help when needed.",
+              "Les estimations peuvent être erronées. Faites toujours confiance à votre jugement et cherchez une aide professionnelle ou d’urgence au besoin.",
+            )}
+          </p>
+        </>
+      ) : (
+        <>
+          <p>
+            {t(
+              "We do not require accounts and we do not intentionally track you across sessions. Raw pasted text is not stored long-term on our servers. We retain anonymized analysis metadata such as severity band, score, categories, locale, optional label, and feedback — without the original pasted content.",
+              "Nous n’exigeons pas de comptes et nous ne cherchons pas à vous suivre d’une session à l’autre. Le texte collé brut n’est pas conservé durablement sur nos serveurs. Nous retenons des métadonnées d’analyse anonymisées (bande de gravité, score, catégories, locale, note facultative et commentaires) — sans le contenu collé original.",
+            )}
+          </p>
+          <p>
+            {t(
+              "Optional region selection is used only to choose relevant crisis resource listings and is not used for advertising or behavioral profiling. The browser extension only opens our web app with text you selected; it does not scrape sites or monitor your browsing.",
+              "Le choix facultatif de région sert uniquement à afficher des ressources de crise pertinentes et n’est pas utilisé pour de la publicité ou un profilage comportemental. L’extension de navigateur ouvre seulement notre application web avec le texte que vous avez sélectionné; elle n’extrait pas de sites ni ne surveille votre navigation.",
+            )}
+          </p>
+          <p>
+            {t(
+              "Hosting may be outside Canada. This draft aims to reflect a Canada-first privacy baseline (including Quebec Law 25–aligned disclosure intent) and will be finalized with legal review before public launch.",
+              "L’hébergement peut être situé hors du Canada. Cette ébauche vise une base de confidentialité Canada d’abord (y compris une intention d’alignement avec la Loi 25 du Québec) et sera finalisée avec une revue juridique avant le lancement public.",
+            )}
+          </p>
+        </>
+      )}
     </section>
   );
 };

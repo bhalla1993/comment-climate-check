@@ -55,17 +55,35 @@ class SupportContent(BaseModel):
     crisis_resources: List[CrisisResource]
 
 
+class SegmentBreakdownItem(BaseModel):
+    part_index: int = Field(..., ge=1, description="1-based part number (Part X of Y).")
+    part_count: int = Field(..., ge=1)
+    severity_band: SeverityBand
+    hate_score: float = Field(..., ge=0.0, le=100.0)
+    top_categories: List[str]
+    preview: str = Field(..., description="Short neutral preview of normalized segment text.")
+
+
+class SegmentBreakdown(BaseModel):
+    available: bool
+    part_count: int = 0
+    segments: List[SegmentBreakdownItem] = Field(default_factory=list)
+    fallback_reason: Optional[str] = None
+
+
 class AnalyzeResponse(BaseModel):
     analysis_id: str
     hate_score: float = Field(..., ge=0.0, le=100.0)
     severity_band: SeverityBand
     crisis_tier: bool
     mixed_signals: bool = False
+    near_boundary: bool = False
     summary_text: str
     top_categories: List[str]
     scoring_version: str
     locale: str
     support_content: SupportContent
+    segment_breakdown: Optional[SegmentBreakdown] = None
     debug: Optional[Dict[str, Any]] = None
 
 

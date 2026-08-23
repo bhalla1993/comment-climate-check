@@ -145,6 +145,12 @@ The design documents remain the source of truth for scope and constraints. Read 
 4. [`docs/FRONTEND_MVP_STRUCTURE.md`](docs/FRONTEND_MVP_STRUCTURE.md) — Vite + React page/component structure, state management, API integration, accessibility, i18n (EN/FR), and PWA configuration.
 5. [`docs/MVP1-ALIGNMENT-REVIEW.md`](docs/MVP1-ALIGNMENT-REVIEW.md) — cross-document review confirming the above four docs are consistent with each other and with the master blueprint. Verdict: **Ready to Build.**
 6. [`docs/MVP2-ROADMAP.md`](docs/MVP2-ROADMAP.md) — **MVP2 scope document.** Locked decisions, feature tracks (UX polish, feature depth, accessibility, operational maturity, sustainability/monetization, PWA polish), sequencing, cost impact, and what stays explicitly out of scope. Start here for any MVP2 work.
+7. [`docs/MVP3-ROADMAP.md`](docs/MVP3-ROADMAP.md) — **MVP3 scope document.** Clarity & workflow phase: per-segment breakdown, scoring_v2, paste workflow refinements, browser extension (gated), support depth, and legal launch readiness. Start here for any MVP3 work.
+8. [`docs/GUIDES-LINK-REVIEW.md`](docs/GUIDES-LINK-REVIEW.md) — Founder checklist for periodically reviewing Support Guides Hub links.
+
+### Browser extension (optional, MVP3)
+
+A minimal Chrome/Edge extension lives in [`extension/`](extension/). It adds a context-menu action: select text → open the web app with that text pre-filled. See [`extension/README.md`](extension/README.md) for load-unpacked instructions. It never scrapes pages or injects into social apps.
 
 ---
 

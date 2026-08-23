@@ -4,7 +4,15 @@ from typing import Dict, List, Tuple
 from .schemas import ModerationResult, SeverityBand
 
 
-SCORING_VERSION = "scoring_v1"
+SCORING_VERSION = "scoring_v2"
+
+# Band thresholds (0–100 internal score).
+BAND_LOW_MAX = 20.0
+BAND_MODERATE_MAX = 40.0
+BAND_HIGH_MAX = 70.0
+
+# If score is within this many points of a band edge, flag near_boundary.
+NEAR_BOUNDARY_MARGIN = 3.0
 
 
 @dataclass
@@ -14,6 +22,7 @@ class ScoringOutput:
     crisis_tier: bool
     top_categories: List[str]
     mixed_signals: bool
+    near_boundary: bool
     scoring_version: str = SCORING_VERSION
 
 
@@ -61,13 +70,23 @@ def _compute_weighted_score(category_scores: Dict[str, float]) -> float:
 
 
 def _band_for_score(score: float) -> SeverityBand:
-    if score <= 20:
+    if score <= BAND_LOW_MAX:
         return SeverityBand.LOW
-    if score <= 40:
+    if score <= BAND_MODERATE_MAX:
         return SeverityBand.MODERATE
-    if score <= 70:
+    if score <= BAND_HIGH_MAX:
         return SeverityBand.HIGH
     return SeverityBand.SEVERE
+
+
+def _is_near_band_boundary(score: float) -> bool:
+    """True when the score sits close to a band threshold (MVP3 uncertainty flag)."""
+    edges = (BAND_LOW_MAX, BAND_MODERATE_MAX, BAND_HIGH_MAX)
+    margin = NEAR_BOUNDARY_MARGIN
+    for edge in edges:
+        if abs(score - edge) <= margin:
+            return True
+    return False
 
 
 def _extract_top_category_labels(category_scores: Dict[str, float]) -> List[str]:
@@ -101,12 +120,12 @@ def _count_distinct_concern_groups(category_scores: Dict[str, float]) -> int:
 
 def score_moderation(result: ModerationResult) -> ScoringOutput:
     """
-    Deterministic scoring_v1 implementation.
+    Deterministic scoring_v2 implementation.
 
     - Computes a weighted aggregate from moderation category scores.
     - Maps to a 0–100 internal score.
     - Applies crisis-tier logic for self-harm-related content.
-    - Emits a severity band and top contributing category labels.
+    - Emits a severity band, top contributing category labels, and near-boundary flag.
     """
     category_scores = result.category_scores or {}
 
@@ -147,6 +166,7 @@ def score_moderation(result: ModerationResult) -> ScoringOutput:
 
     top_categories = _extract_top_category_labels(category_scores)
     mixed_signals = _count_distinct_concern_groups(category_scores) >= 2
+    near_boundary = _is_near_band_boundary(hate_score)
 
     return ScoringOutput(
         hate_score=hate_score,
@@ -154,5 +174,6 @@ def score_moderation(result: ModerationResult) -> ScoringOutput:
         crisis_tier=crisis_tier,
         top_categories=top_categories,
         mixed_signals=mixed_signals,
+        near_boundary=near_boundary,
     )
 

@@ -1,5 +1,21 @@
 export type SeverityBand = "low" | "moderate" | "high" | "severe";
 
+export interface SegmentBreakdownItem {
+  part_index: number;
+  part_count: number;
+  severity_band: SeverityBand;
+  hate_score: number;
+  top_categories: string[];
+  preview: string;
+}
+
+export interface SegmentBreakdown {
+  available: boolean;
+  part_count: number;
+  segments: SegmentBreakdownItem[];
+  fallback_reason?: string | null;
+}
+
 export interface AnalyzeRequest {
   pasted_text: string;
   label?: string;
@@ -29,11 +45,13 @@ export interface AnalyzeResponse {
   severity_band: SeverityBand;
   crisis_tier: boolean;
   mixed_signals: boolean;
+  near_boundary: boolean;
   summary_text: string;
   top_categories: string[];
   scoring_version: string;
   locale: string;
   support_content: SupportContent;
+  segment_breakdown?: SegmentBreakdown | null;
   debug?: {
     moderation_model?: string;
     [key: string]: unknown;

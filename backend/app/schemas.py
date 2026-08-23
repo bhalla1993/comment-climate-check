@@ -60,6 +60,7 @@ class AnalyzeResponse(BaseModel):
     hate_score: float = Field(..., ge=0.0, le=100.0)
     severity_band: SeverityBand
     crisis_tier: bool
+    mixed_signals: bool = False
     summary_text: str
     top_categories: List[str]
     scoring_version: str
@@ -83,6 +84,22 @@ class HealthzResponse(BaseModel):
     uptime_seconds: float
     version: str
     moderation_up: bool
+
+
+class MetricsDailyBucket(BaseModel):
+    date: str
+    analyses: int
+    feedback: int
+
+
+class MetricsSummaryResponse(BaseModel):
+    window_days: int
+    analysis_count: int
+    feedback_count: int
+    helpful_feedback_count: int
+    band_counts: Dict[str, int]
+    category_counts: Dict[str, int]
+    daily_buckets: List[MetricsDailyBucket]
 
 
 class ModerationResult(BaseModel):

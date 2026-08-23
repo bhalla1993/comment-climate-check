@@ -28,6 +28,7 @@ export interface AnalyzeResponse {
   hate_score: number;
   severity_band: SeverityBand;
   crisis_tier: boolean;
+  mixed_signals: boolean;
   summary_text: string;
   top_categories: string[];
   scoring_version: string;
@@ -43,5 +44,28 @@ export interface FeedbackRequest {
   analysis_id: string;
   helpful: boolean;
   comment?: string;
+}
+
+export interface HealthzResponse {
+  status: "ok";
+  uptime_seconds: number;
+  version: string;
+  moderation_up: boolean;
+}
+
+export interface MetricsDailyBucket {
+  date: string;
+  analyses: number;
+  feedback: number;
+}
+
+export interface MetricsSummaryResponse {
+  window_days: number;
+  analysis_count: number;
+  feedback_count: number;
+  helpful_feedback_count: number;
+  band_counts: Record<string, number>;
+  category_counts: Record<string, number>;
+  daily_buckets: MetricsDailyBucket[];
 }
 

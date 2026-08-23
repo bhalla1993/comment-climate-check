@@ -15,6 +15,12 @@ class Settings(BaseSettings):
     )
 
     openai_api_key: Optional[str] = Field(default=None, alias="OPENAI_API_KEY")
+    metrics_access_token: Optional[str] = Field(default=None, alias="METRICS_ACCESS_TOKEN")
+
+    # Comma-separated list of allowed frontend origins for CORS, e.g.
+    # "https://commentclimatecheck.com,https://www.commentclimatecheck.com".
+    # Defaults to "*" for local dev/testing; set explicitly in production.
+    allowed_origins: str = Field(default="*", alias="ALLOWED_ORIGINS")
 
     database_url: AnyUrl | str = Field(
         default=os.getenv("DATABASE_URL", "sqlite:///./app.db"), alias="DATABASE_URL"

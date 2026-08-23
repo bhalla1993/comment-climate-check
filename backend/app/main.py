@@ -1,8 +1,10 @@
 import time
 import uuid
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -19,6 +21,8 @@ from .schemas import (
     FeedbackRequest,
     FeedbackResponse,
     HealthzResponse,
+    MetricsDailyBucket,
+    MetricsSummaryResponse,
     ModerationResult,
     Region,
     SeverityBand,
@@ -36,10 +40,19 @@ app = FastAPI(title="Comment Climate Check API", version=settings.release_versio
 Base.metadata.create_all(bind=engine)
 
 
-# CORS: frontend origin(s) should be configured via env in real deployments.
+# CORS: origins are configurable via the ALLOWED_ORIGINS env var (comma-separated).
+# Defaults to "*" for local dev; production deployments should set this to the
+# exact frontend origin(s) (e.g., "https://commentclimatecheck.com").
+def _resolve_allowed_origins(raw: str) -> list[str]:
+    cleaned = (raw or "").strip()
+    if not cleaned or cleaned == "*":
+        return ["*"]
+    return [origin.strip() for origin in cleaned.split(",") if origin.strip()]
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # For MVP1/local dev; tighten to specific origins in production deployment configs.
+    allow_origins=_resolve_allowed_origins(settings.allowed_origins),
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -74,6 +87,33 @@ async def _validation_error_handler(request: Request, exc: RequestValidationErro
             "detail": "We could not process your request. Please make sure the pasted text is not empty, stays within the character limit, and that all fields are valid."
         },
     )
+
+
+def _require_metrics_token(authorization: str | None = Header(default=None)) -> None:
+    if not settings.metrics_access_token:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Metrics dashboard is not configured on this deployment.",
+        )
+
+    if not authorization:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Dashboard access token is required.",
+        )
+
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Dashboard access token is required.",
+        )
+
+    if token != settings.metrics_access_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid dashboard access token.",
+        )
 
 
 @app.post("/analyze", response_model=AnalyzeResponse)
@@ -148,6 +188,7 @@ async def analyze(
         hate_score=scoring_output.hate_score,
         severity_band=scoring_output.severity_band,
         crisis_tier=scoring_output.crisis_tier,
+        mixed_signals=scoring_output.mixed_signals,
         summary_text=_build_summary_text(scoring_output.severity_band, scoring_output.top_categories),
         top_categories=scoring_output.top_categories,
         scoring_version=SCORING_VERSION,
@@ -211,6 +252,51 @@ def healthz() -> HealthzResponse:
         uptime_seconds=uptime,
         version=settings.release_version,
         moderation_up=_LAST_MODERATION_OK,
+    )
+
+
+@app.get("/metrics/summary", response_model=MetricsSummaryResponse, dependencies=[Depends(_require_metrics_token)])
+def metrics_summary(days: int = 7, db: Session = Depends(get_db)) -> MetricsSummaryResponse:
+    window_days = max(1, min(days, 30))
+    cutoff = datetime.now(timezone.utc) - timedelta(days=window_days - 1)
+
+    analyses = db.query(Analysis).filter(Analysis.created_at >= cutoff).all()
+    feedback = db.query(Feedback).filter(Feedback.created_at >= cutoff).all()
+
+    band_counter: Counter[str] = Counter(
+        analysis.severity_band for analysis in analyses if analysis.severity_band
+    )
+    category_counter: Counter[str] = Counter()
+    daily_counter: dict[str, dict[str, int]] = defaultdict(lambda: {"analyses": 0, "feedback": 0})
+
+    for analysis in analyses:
+        date_key = analysis.created_at.date().isoformat()
+        daily_counter[date_key]["analyses"] += 1
+        for category in analysis.top_categories or []:
+            category_counter[str(category)] += 1
+
+    for item in feedback:
+        date_key = item.created_at.date().isoformat()
+        daily_counter[date_key]["feedback"] += 1
+
+    ordered_dates = sorted(daily_counter.keys())
+    daily_buckets = [
+        MetricsDailyBucket(
+            date=date_key,
+            analyses=daily_counter[date_key]["analyses"],
+            feedback=daily_counter[date_key]["feedback"],
+        )
+        for date_key in ordered_dates
+    ]
+
+    return MetricsSummaryResponse(
+        window_days=window_days,
+        analysis_count=len(analyses),
+        feedback_count=len(feedback),
+        helpful_feedback_count=sum(1 for item in feedback if item.helpful),
+        band_counts={band.value: band_counter.get(band.value, 0) for band in SeverityBand},
+        category_counts=dict(category_counter.most_common(10)),
+        daily_buckets=daily_buckets,
     )
 
 

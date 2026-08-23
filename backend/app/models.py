@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy import (
     Boolean,
@@ -13,11 +13,19 @@ from sqlalchemy import (
 from .database import Base
 
 
+def _utcnow() -> datetime:
+    # Always store timezone-aware UTC timestamps so comparisons (e.g. in the
+    # metrics endpoint) behave consistently across SQLite (local dev) and
+    # Postgres (production), where naive datetimes can be interpreted
+    # inconsistently.
+    return datetime.now(timezone.utc)
+
+
 class Analysis(Base):
     __tablename__ = "analyses"
 
     id = Column(String, primary_key=True, index=True)  # analysis_id (UUID as str)
-    created_at = Column(DateTime(timezone=True), default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
     locale = Column(String, nullable=True)
     region = Column(String, nullable=True)  # "ca" | "other"
@@ -39,7 +47,7 @@ class Feedback(Base):
 
     id = Column(String, primary_key=True, index=True)  # UUID as str
     analysis_id = Column(String, nullable=False, index=True)
-    created_at = Column(DateTime(timezone=True), default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
     helpful = Column(Boolean, nullable=False)
     comment = Column(Text, nullable=True)

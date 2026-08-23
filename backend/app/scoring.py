@@ -13,6 +13,7 @@ class ScoringOutput:
     severity_band: SeverityBand
     crisis_tier: bool
     top_categories: List[str]
+    mixed_signals: bool
     scoring_version: str = SCORING_VERSION
 
 
@@ -83,6 +84,21 @@ def _extract_top_category_labels(category_scores: Dict[str, float]) -> List[str]
     return [name for name, _ in labels[:3]]
 
 
+# Threshold for a category group to count as a "real" concern for the
+# mixed-signals flag. Kept higher than the 0.1 label-display threshold above
+# so we only flag genuinely distinct concerns, not incidental noise.
+MIXED_SIGNAL_THRESHOLD = 0.25
+
+
+def _count_distinct_concern_groups(category_scores: Dict[str, float]) -> int:
+    count = 0
+    for cat_set, _label in USER_FACING_CATEGORY_LABELS:
+        combined = max((category_scores.get(name, 0.0) for name in cat_set), default=0.0)
+        if combined >= MIXED_SIGNAL_THRESHOLD:
+            count += 1
+    return count
+
+
 def score_moderation(result: ModerationResult) -> ScoringOutput:
     """
     Deterministic scoring_v1 implementation.
@@ -130,11 +146,13 @@ def score_moderation(result: ModerationResult) -> ScoringOutput:
         band = SeverityBand.MODERATE
 
     top_categories = _extract_top_category_labels(category_scores)
+    mixed_signals = _count_distinct_concern_groups(category_scores) >= 2
 
     return ScoringOutput(
         hate_score=hate_score,
         severity_band=band,
         crisis_tier=crisis_tier,
         top_categories=top_categories,
+        mixed_signals=mixed_signals,
     )
 

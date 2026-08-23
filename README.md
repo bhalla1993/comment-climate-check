@@ -51,6 +51,11 @@ From the `backend/` directory:
    - `RELEASE_VERSION` – free-form version string for `/healthz` (e.g. `backend-1.0.0`).
    - `DATABASE_URL` – SQLAlchemy-style URL. Defaults to `sqlite:///./app.db` if not set.
 
+   Optional (MVP2):
+
+   - `METRICS_ACCESS_TOKEN` – bearer token required to call `GET /metrics/summary`. If unset, the founder dashboard endpoint is disabled (returns `503`). Generate a long random string (e.g. `openssl rand -hex 32`) and keep it secret.
+   - `ALLOWED_ORIGINS` – comma-separated list of frontend origins allowed via CORS (e.g. `https://commentclimatecheck.com,https://www.commentclimatecheck.com`). Defaults to `*`, which is fine for local dev but **should be set explicitly in production**.
+
    Example `.env` for local SQLite:
 
    ```env
@@ -58,6 +63,8 @@ From the `backend/` directory:
    ENVIRONMENT=dev
    RELEASE_VERSION=backend-1.0.0
    # DATABASE_URL=sqlite:///./app.db  # default
+   METRICS_ACCESS_TOKEN=replace-with-a-long-random-string
+   # ALLOWED_ORIGINS=https://your-frontend-domain.com  # tighten in production
    ```
 
 4. **Run the API with Uvicorn**:
@@ -73,6 +80,7 @@ From the `backend/` directory:
      - `POST /analyze`
      - `POST /feedback`
      - `GET /healthz`
+     - `GET /metrics/summary` (requires `Authorization: Bearer <METRICS_ACCESS_TOKEN>`; used by the founder dashboard)
 
 5. **Quick health check**:
 
@@ -101,6 +109,8 @@ From the `frontend/` directory:
 
    ```env
    VITE_API_BASE_URL=http://localhost:8000
+   # Optional (MVP2): shows a Ko-fi link next to GitHub Sponsors in the footer.
+   # VITE_KOFI_URL=https://ko-fi.com/your-page
    ```
 
 3. **Run the dev server**:
@@ -134,6 +144,7 @@ The design documents remain the source of truth for scope and constraints. Read 
 3. [`docs/SCORING_ENGINE_DESIGN.md`](docs/SCORING_ENGINE_DESIGN.md) — how the Hate/Impact Score (`scoring_v1`) is calculated from OpenAI Moderation output, severity bands, crisis-tier logic, and testing strategy.
 4. [`docs/FRONTEND_MVP_STRUCTURE.md`](docs/FRONTEND_MVP_STRUCTURE.md) — Vite + React page/component structure, state management, API integration, accessibility, i18n (EN/FR), and PWA configuration.
 5. [`docs/MVP1-ALIGNMENT-REVIEW.md`](docs/MVP1-ALIGNMENT-REVIEW.md) — cross-document review confirming the above four docs are consistent with each other and with the master blueprint. Verdict: **Ready to Build.**
+6. [`docs/MVP2-ROADMAP.md`](docs/MVP2-ROADMAP.md) — **MVP2 scope document.** Locked decisions, feature tracks (UX polish, feature depth, accessibility, operational maturity, sustainability/monetization, PWA polish), sequencing, cost impact, and what stays explicitly out of scope. Start here for any MVP2 work.
 
 ---
 
